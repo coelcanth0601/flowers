@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>lily</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      background: #050508;
+      color: #eef2ff;
+      font-family: "Courier New", Courier, monospace;
+      overflow-x: hidden;
+      overscroll-behavior: none;
+    }
+
+    /* Scroll track drives the blooming timeline */
+    .scroll-track {
+      height: 460vh;
+      width: 100%;
+    }
+
+    /* Fixed 3D viewport */
+    .stage {
+      position: fixed;
+      inset: 0;
+      background: radial-gradient(circle at 50% 48%, #11131a 0%, #050508 75%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    canvas {
+      display: block;
+      cursor: grab;
+      touch-action: pan-y; /* Vertical swipe scrolls to bloom, horizontal drag rotates */
+    }
+    canvas.dragging {
+      cursor: grabbing;
+    }
+
+    /* Scroll prompt shown before scrolling */
+    .scroll-prompt {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 5;
+      text-align: center;
+      pointer-events: none;
+      color: rgba(225, 232, 245, 0.72);
+      font-size: 0px;
+      letter-spacing: 1.2px;
+      transition: opacity 0.35s ease;
+    }
+    .scroll-prompt .arrow {
+      display: block;
+      margin-top: 8px;
+      font-size: 20px;
+      animation: bob 1.5s ease-in-out infinite;
+    }
+    @keyframes bob {
+      0%, 100% { transform: translateY(0); opacity: 0.5; }
+      50% { transform: translateY(6px); opacity: 1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="scroll-track" aria-hidden="true"></div>
+
+  <div class="stage">
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div id="scrollPrompt" class="scroll-prompt">
+    Scroll down to bloom
+    <span class="arrow">↓</span>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const scrollPrompt = document.getElementById("scrollPrompt");
+
+    // --- ASCII Renderer Setup ---
+    const CHARS = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+    const COLS = 160;
+    const ROWS = 98;
+    const CELL_W = 7;
+    const CELL_H = 9;
+
+    canvas.width = COLS * CELL_W;
+    canvas.height = ROWS * CELL_H;
+
+    function resize() {
+      const scale = Math.min(
+        window.innerWidth / canvas.width,
+        window.innerHeight / canvas.height
+      ) * 0.96;
+      canvas.style.width = `${canvas.width * scale}px`;
+      canvas.style.height = `${canvas.height * scale}px`;
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    const SIZE = COLS * ROWS;
+    const zBuf = new Float32Array(SIZE);
+    const charBuf = new Uint8Array(SIZE);
+    const rBuf = new Uint8Array(SIZE);
+    const gBuf = new Uint8Array(SIZE);
+    const bBuf = new Uint8Array(SIZE);
+
+    // Camera & perspective (auto-rotation disabled)
+    const CAM_DIST = 118;
+    const FOV = 135;
+    const ASPECT = CELL_H / CELL_W;
+    let camYaw = 0.25;
+    let camYawVel = 0;
+
+    // Directional key light
+    const LIGHT = normalize3(-0.42, 0.72, 0.55);
+    const HALF_VEC = normalize3(LIGHT[0], LIGHT[1], LIGHT[2] + 1.0);
+
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+    function smoothstep(e0, e1, x) {
+      const t = clamp((x - e0) / (e1 - e0), 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+    function normalize3(x, y, z) {
+      const len = Math.hypot(x, y, z) || 1;
+      return [x / len, y / len, z / len];
+    }
+    function quadBezier(p0, p1, p2, t) {
+      const inv = 1 - t;
+      return inv * inv * p0 + 2 * inv * t * p1 + t * t * p2;
+    }
+
+    let cosCamY = 1, sinCamY = 0;
+    const CAM_PITCH = 0.12;
+    const cosCamX = Math.cos(CAM_PITCH);
+    const sinCamX = Math.sin(CAM_PITCH);
+
+    function projectAndPlot(wx, wy, wz, chIdx, r, g, b) {
+      const rx = wx * cosCamY + wz * sinCamY;
+      const rz0 = -wx * sinCamY + wz * cosCamY;
+
+      const ry = wy * cosCamX - rz0 * sinCamX;
+      const rz = wy * sinCamX + rz0 * cosCamX;
+
+      const depth = CAM_DIST - rz;
+      if (depth < 10) return;
+
+      const persp = FOV / depth;
+      const sx = Math.round(COLS * 0.5 + rx * persp * ASPECT);
+      const sy = Math.round(ROWS * 0.54 - ry * persp);
+
+      if (sx < 0 || sx >= COLS || sy < 0 || sy >= ROWS) return;
+      const idx = sy * COLS + sx;
+      if (rz > zBuf[idx]) {
+        const fog = clamp(0.68 + 0.36 * ((rz + 35) / 70), 0.52, 1.08);
+        zBuf[idx] = rz;
+        charBuf[idx] = chIdx;
+        rBuf[idx] = clamp(Math.round(r * fog), 0, 255);
+        gBuf[idx] = clamp(Math.round(g * fog), 0, 255);
+        bBuf[idx] = clamp(Math.round(b * fog), 0, 255);
+      }
+    }
+
+    function shadeNormal(nx, ny, nz, specStrength = 0.22) {
+      const rnx = nx * cosCamY + nz * sinCamY;
+      const rnz0 = -nx * sinCamY + nz * cosCamY;
+      const rny = ny * cosCamX - rnz0 * sinCamX;
+      const rnz = ny * sinCamX + rnz0 * cosCamX;
+
+      const ndotl = rnx * LIGHT[0] + rny * LIGHT[1] + rnz * LIGHT[2];
+      const diffuse = ndotl >= 0
+        ? 0.28 + 0.72 * ndotl
+        : 0.24 + 0.44 * (-ndotl);
+
+      const ndoth = Math.abs(rnx * HALF_VEC[0] + rny * HALF_VEC[1] + rnz * HALF_VEC[2]);
+      const spec = Math.pow(ndoth, 16) * specStrength;
+
+      return clamp(diffuse + spec, 0.14, 1.18);
+    }
+
+    // Botanical lily palettes
+    const PALETTES = {
+      stargazer: { throat: [120, 155, 55], base: [145, 12, 55],  mid: [225, 45, 115], tip: [255, 225, 238], spot: [75, 5, 25] },
+      crimson:   { throat: [105, 130, 45], base: [110, 8, 18],   mid: [205, 24, 42],  tip: [255, 105, 105], spot: [55, 4, 10] },
+      gold:      { throat: [130, 150, 35], base: [175, 110, 10], mid: [248, 200, 38], tip: [255, 248, 170], spot: [110, 45, 5] },
+      white:     { throat: [135, 175, 65], base: [185, 200, 155],mid: [236, 236, 228],tip: [255, 255, 255], spot: [180, 165, 95] },
+      peach:     { throat: [135, 155, 60], base: [175, 68, 42],  mid: [248, 145, 105],tip: [255, 228, 208], spot: [125, 32, 18] },
+      blush:     { throat: [135, 165, 65], base: [165, 48, 92],  mid: [242, 138, 178],tip: [255, 232, 242], spot: [105, 18, 52] },
+      cream:     { throat: [130, 165, 60], base: [175, 150, 95], mid: [245, 228, 188],tip: [255, 252, 238], spot: [130, 88, 35] },
+      coral:     { throat: [125, 150, 50], base: [165, 35, 35],  mid: [242, 92, 72],  tip: [255, 190, 165], spot: [95, 15, 15] },
+    };
+
+    const BASE_Y = -36;
+    const TIE_Y = -23;
+
+    function createFlower(angleDeg, radius, height, palette, scale, tiltOut, delay, isBud = false) {
+      const a = (angleDeg * Math.PI) / 180;
+      const tipX = Math.cos(a) * radius;
+      const tipZ = Math.sin(a) * radius;
+      const baseX = Math.cos(a + Math.PI) * 2.2;
+      const baseZ = Math.sin(a + Math.PI) * 2.2;
+      return {
+        angle: a,
+        baseX, baseZ,
+        tipX, tipY: height, tipZ,
+        ctrlX: tipX * 0.42,
+        ctrlZ: tipZ * 0.42,
+        palette,
+        scale,
+        tiltOut,
+        roll: (angleDeg % 60) * 0.02,
+        delay,
+        isBud,
+        seed: Math.abs(Math.round(angleDeg * 13 + height * 7)),
+      };
+    }
+
+    const FLOWERS = [
+      // Crown
+      createFlower(25,   6.5, 25, PALETTES.crimson,   12.8, 0.36, 0.05),
+      createFlower(150,  7.5, 24, PALETTES.gold,      12.2, 0.40, 0.14),
+      createFlower(270,  6.5, 26, PALETTES.white,     13.0, 0.34, 0.20),
+      // Mid tier
+      createFlower(0,   16.5, 14, PALETTES.stargazer, 13.4, 0.72, 0.12),
+      createFlower(72,  16.0, 15, PALETTES.peach,     12.8, 0.70, 0.24),
+      createFlower(142, 17.5, 12, PALETTES.blush,     13.2, 0.76, 0.30),
+      createFlower(216, 16.5, 14, PALETTES.coral,     12.8, 0.72, 0.18),
+      createFlower(288, 17.0, 13, PALETTES.gold,      12.6, 0.74, 0.28),
+      // Lower outer tier
+      createFlower(38,  22.0,  3, PALETTES.white,     13.2, 0.96, 0.36),
+      createFlower(112, 21.5,  2, PALETTES.crimson,   12.6, 0.98, 0.42),
+      createFlower(195, 22.5,  3, PALETTES.cream,     13.0, 0.95, 0.38),
+      createFlower(318, 21.5,  4, PALETTES.stargazer, 12.8, 0.94, 0.44),
+      // Unopened buds
+      createFlower(88,  13.5, 23, PALETTES.blush,      8.5, 0.48, 0.32, true),
+      createFlower(240, 14.0, 22, PALETTES.gold,       8.2, 0.50, 0.40, true),
+      createFlower(342, 14.5, 21, PALETTES.white,      8.4, 0.52, 0.46, true),
+    ];
+
+    function orientToFlower(x, y, z, f, swayPitch, swayRoll) {
+      const tilt = f.tiltOut + swayPitch;
+      const ct = Math.cos(tilt), st = Math.sin(tilt);
+      const y1 = y * ct - z * st;
+      const z1 = y * st + z * ct;
+
+      const rl = f.roll + swayRoll;
+      const cr = Math.cos(rl), sr = Math.sin(rl);
+      const x2 = x * cr - y1 * sr;
+      const y2 = x * sr + y1 * cr;
+
+      const yaw = Math.PI * 0.5 - f.angle;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const x3 = x2 * cy + z1 * sy;
+      const z3 = -x2 * sy + z1 * cy;
+      return [x3, y2, z3];
+    }
+
+    function drawStemAndLeaves(f, stemProg, leafProg, swayX, swayZ) {
+      if (stemProg <= 0.005) return [f.baseX, BASE_Y, f.baseZ];
+      const steps = 44;
+      const tipX = f.tipX + swayX;
+      const tipY = f.tipY;
+      const tipZ = f.tipZ + swayZ;
+      const ctrlX = f.ctrlX + swayX * 0.35;
+      const ctrlY = lerp(BASE_Y, tipY, 0.48);
+      const ctrlZ = f.ctrlZ + swayZ * 0.35;
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        if (t > stemProg) break;
+
+        const x = quadBezier(f.baseX, ctrlX, tipX, t);
+        const y = quadBezier(BASE_Y, ctrlY, tipY, t);
+        const z = quadBezier(f.baseZ, ctrlZ, tipZ, t);
+
+        const radius = lerp(0.85, 0.55, t);
+        for (let a = 0; a < 4; a++) {
+          const ang = (a / 4) * Math.PI * 2;
+          const nx = Math.cos(ang);
+          const nz = Math.sin(ang);
+          const lum = shadeNormal(nx, 0.15, nz, 0.12);
+          const r = lerp(38, 95, t) * lum;
+          const g = lerp(95, 178, t) * lum;
+          const b = lerp(32, 62, t) * lum;
+          const chIdx = clamp(Math.floor(lum * (CHARS.length - 1)), 4, CHARS.length - 2);
+          projectAndPlot(x + nx * radius, y, z + nz * radius, chIdx, r, g, b);
+        }
+
+        if (leafProg > 0 && i > 11 && i < steps - 7 && i % 8 === 0) {
+          const leafAz = f.angle + (i * 2.15) + (f.seed % 5);
+          const leafLen = (10.5 + (i % 4) * 1.4) * leafProg;
+          drawLeaf3D(x, y, z, leafAz, leafLen, swayX * 0.25, swayZ * 0.25);
+        }
+      }
+
+      return [tipX, tipY, tipZ];
+    }
+
+    function drawLeaf3D(ox, oy, oz, az, length, swayX, swayZ) {
+      const ca = Math.cos(az), sa = Math.sin(az);
+      const uSteps = 16;
+      const vSteps = 3;
+
+      for (let iu = 1; iu <= uSteps; iu++) {
+        const u = iu / uSteps;
+        const rDist = u * length * 1.05;
+        const hDist = Math.sin(u * Math.PI * 0.78) * length * 0.36 - u * u * length * 0.18;
+        const halfW = Math.sin(Math.pow(u, 0.75) * Math.PI) * length * 0.18;
+
+        for (let iv = -vSteps; iv <= vSteps; iv++) {
+          const v = iv / vSteps;
+          const lat = v * halfW;
+          const cup = (1 - v * v) * 0.45;
+
+          const px = ox + (rDist * ca - lat * sa) + swayX * u;
+          const py = oy + hDist - cup * 0.35;
+          const pz = oz + (rDist * sa + lat * ca) + swayZ * u;
+
+          const nx = -v * 0.45 * sa + ca * (u * 0.35);
+          const ny = 0.85 - u * 0.35;
+          const nz = v * 0.45 * ca + sa * (u * 0.35);
+          const [nnx, nny, nnz] = normalize3(nx, ny, nz);
+
+          const lum = shadeNormal(nnx, nny, nnz, 0.30);
+          const veinBoost = Math.abs(v) < 0.2 ? 1.12 : 1.0;
+          const r = lerp(28, 78, u) * lum * veinBoost;
+          const g = lerp(88, 172, u) * lum * veinBoost;
+          const b = lerp(25, 52, u) * lum * veinBoost;
+          const chIdx = clamp(Math.floor(lum * (CHARS.length - 1)), 3, CHARS.length - 2);
+          projectAndPlot(px, py, pz, chIdx, r, g, b);
+        }
+      }
+    }
+
+    function drawBouquetWrap(progress) {
+      if (progress <= 0.15) return;
+      const alpha = smoothstep(0.15, 0.7, progress);
+      const turns = 7;
+      for (let k = 0; k < turns; k++) {
+        const y = lerp(TIE_Y - 2.4, TIE_Y + 2.4, k / (turns - 1));
+        const radius = 3.9 + Math.sin(k * 0.9) * 0.18;
+        const segs = 32;
+        for (let s = 0; s < segs; s++) {
+          const a = (s / segs) * Math.PI * 2;
+          const nx = Math.cos(a), nz = Math.sin(a);
+          const lum = shadeNormal(nx, 0.1, nz, 0.10) * alpha;
+          const r = 175 * lum, g = 142 * lum, b = 102 * lum;
+          const chIdx = clamp(Math.floor(lum * (CHARS.length - 1)), 4, CHARS.length - 4);
+          projectAndPlot(nx * radius, y, nz * radius, chIdx, r, g, b);
+        }
+      }
+    }
+
+    function drawLily3D(f, cx, cy, cz, bloomProg, swayPitch, swayRoll) {
+      if (bloomProg <= 0.01) return;
+
+      const open = f.isBud ? bloomProg * 0.14 : bloomProg;
+      const scale = f.scale * lerp(0.38, 1.0, smoothstep(0.0, 0.75, bloomProg));
+      const petals = 6;
+
+      for (let p = 0; p < petals; p++) {
+        const isInner = p % 2 === 1;
+        const az = (p / petals) * Math.PI * 2 + (isInner ? 0.0 : 0.03);
+        const ca = Math.cos(az), sa = Math.sin(az);
+
+        const pLen = scale * (isInner ? 0.96 : 1.04);
+        const maxW = pLen * (isInner ? 0.30 : 0.34);
+        const whorlOffset = isInner ? 0.35 : 0.0;
+
+        const uSteps = f.isBud ? 14 : 21;
+        const vSteps = f.isBud ? 4 : 6;
+
+        for (let iu = 0; iu <= uSteps; iu++) {
+          const u = iu / uSteps;
+
+          const rBud = Math.sin(u * Math.PI) * 0.22 * pLen;
+          const hBud = u * pLen * 0.95;
+
+          const rBloom = (Math.pow(u, 0.80) * 0.94 + Math.sin(u * Math.PI) * 0.13) * pLen;
+          const hBloom = (Math.pow(u, 0.62) * 0.64 - Math.pow(u, 2.35) * 0.48) * pLen;
+
+          const rSpine = lerp(rBud, rBloom, open) + whorlOffset * (1 - u * 0.5);
+          const hSpine = lerp(hBud, hBloom, open);
+
+          const uNext = Math.min(1, u + 0.02);
+          const rNext = lerp(
+            Math.sin(uNext * Math.PI) * 0.22 * pLen,
+            (Math.pow(uNext, 0.80) * 0.94 + Math.sin(uNext * Math.PI) * 0.13) * pLen,
+            open
+          );
+          const hNext = lerp(
+            uNext * pLen * 0.95,
+            (Math.pow(uNext, 0.62) * 0.64 - Math.pow(uNext, 2.35) * 0.48) * pLen,
+            open
+          );
+          const dr = rNext - rSpine;
+          const dh = hNext - hSpine;
+          const tLen = Math.hypot(dr, dh) || 1;
+          const nr = -dh / tLen;
+          const nh = dr / tLen;
+
+          const halfW = Math.sin(Math.pow(u, 0.66) * Math.PI) * maxW * lerp(0.55, 1.0, open);
+
+          for (let iv = -vSteps; iv <= vSteps; iv++) {
+            const v = iv / vSteps;
+            const lat = v * halfW;
+
+            const midrib = Math.exp(-v * v * 14) * 0.42 * open;
+            const cup = (v * v * 0.22 - 0.10) * maxW;
+            const ruffle = Math.sin(u * 13 + p * 1.7) * (v * v) * 0.38 * open;
+            const offset = cup + ruffle - midrib;
+
+            const rPt = rSpine + nr * offset;
+            const hPt = hSpine + nh * offset;
+
+            const lx = rPt * ca - lat * sa;
+            const lz = rPt * sa + lat * ca;
+            const ly = hPt;
+
+            const nLat = -v * 0.48;
+            const [lnx0, lny0, lnz0] = normalize3(
+              nr * ca - nLat * sa,
+              nh,
+              nr * sa + nLat * ca
+            );
+
+            const [ox, oy, oz] = orientToFlower(lx, ly, lz, f, swayPitch, swayRoll);
+            const [wnx, wny, wnz] = orientToFlower(lnx0, lny0, lnz0, f, swayPitch, swayRoll);
+
+            const ao = lerp(0.56, 1.0, smoothstep(0.0, 0.30, u));
+            const lum = shadeNormal(wnx, wny, wnz, 0.24) * ao;
+
+            let cr, cg, cb;
+            const pal = f.palette;
+            if (f.isBud) {
+              const bt = smoothstep(0.2, 0.9, u);
+              cr = lerp(95, pal.mid[0], bt);
+              cg = lerp(155, pal.mid[1], bt);
+              cb = lerp(65, pal.mid[2], bt);
+            } else if (u < 0.16) {
+              const t = u / 0.16;
+              cr = lerp(pal.throat[0], pal.base[0], t);
+              cg = lerp(pal.throat[1], pal.base[1], t);
+              cb = lerp(pal.throat[2], pal.base[2], t);
+            } else if (u < 0.52) {
+              const t = (u - 0.16) / 0.36;
+              cr = lerp(pal.base[0], pal.mid[0], t);
+              cg = lerp(pal.base[1], pal.mid[1], t);
+              cb = lerp(pal.base[2], pal.mid[2], t);
+            } else {
+              const t = (u - 0.52) / 0.48;
+              cr = lerp(pal.mid[0], pal.tip[0], t);
+              cg = lerp(pal.mid[1], pal.tip[1], t);
+              cb = lerp(pal.mid[2], pal.tip[2], t);
+            }
+
+            if (!f.isBud && Math.abs(v) < 0.15 && u > 0.1 && u < 0.82) {
+              cr = lerp(cr, pal.tip[0], 0.16);
+              cg = lerp(cg, pal.tip[1], 0.16);
+              cb = lerp(cb, pal.tip[2], 0.16);
+            }
+
+            let chIdx = clamp(Math.floor(lum * (CHARS.length - 1)), 2, CHARS.length - 1);
+            if (!f.isBud && u > 0.16 && u < 0.48 && Math.abs(v) < 0.52) {
+              const hash = Math.sin(iu * 19.7 + iv * 31.3 + p * 11.1 + f.seed) * 43758.5453;
+              const frac = hash - Math.floor(hash);
+              if (frac > 0.87) {
+                cr = pal.spot[0];
+                cg = pal.spot[1];
+                cb = pal.spot[2];
+                chIdx = 8;
+              }
+            }
+
+            projectAndPlot(cx + ox, cy + oy, cz + oz, chIdx, cr * lum, cg * lum, cb * lum);
+          }
+        }
+      }
+
+      if (!f.isBud && open > 0.32) {
+        const sProg = smoothstep(0.32, 0.90, open);
+
+        const pHeight = scale * 0.56 * sProg;
+        for (let k = 1; k <= 8; k++) {
+          const u = k / 8;
+          const [ox, oy, oz] = orientToFlower(0, u * pHeight, 0, f, swayPitch, swayRoll);
+          const isStigma = k === 8;
+          projectAndPlot(
+            cx + ox, cy + oy, cz + oz,
+            isStigma ? 62 : 20,
+            isStigma ? 195 : 150,
+            isStigma ? 225 : 205,
+            isStigma ? 115 : 105
+          );
+        }
+
+        for (let s = 0; s < 6; s++) {
+          const az = (s / 6) * Math.PI * 2 + 0.32;
+          const ca = Math.cos(az), sa = Math.sin(az);
+          const sLen = scale * 0.52 * sProg;
+
+          for (let k = 1; k <= 7; k++) {
+            const u = k / 7;
+            const rDist = Math.pow(u, 1.35) * sLen * 0.52;
+            const hDist = u * sLen * 0.88;
+            const lx = rDist * ca;
+            const lz = rDist * sa;
+            const [ox, oy, oz] = orientToFlower(lx, hDist, lz, f, swayPitch, swayRoll);
+
+            if (k < 7) {
+              projectAndPlot(cx + ox, cy + oy, cz + oz, 14, 185, 215, 140);
+            } else {
+              for (let a = -1; a <= 1; a++) {
+                const ax = lx - a * 0.45 * sa;
+                const az2 = lz + a * 0.45 * ca;
+                const [aox, aoy, aoz] = orientToFlower(ax, hDist, az2, f, swayPitch, swayRoll);
+                projectAndPlot(cx + aox, cy + aoy, cz + aoz, 66, 235, 125, 28);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // --- Interactive Controls (Manual Sideways Rotation Only) ---
+    let isDragging = false;
+    let lastPointerX = 0;
+    const keys = { left: false, right: false };
+
+    canvas.addEventListener("pointerdown", (e) => {
+      isDragging = true;
+      lastPointerX = e.clientX;
+      camYawVel = 0;
+      canvas.classList.add("dragging");
+      if (e.pointerType === "mouse") {
+        canvas.setPointerCapture(e.pointerId);
+      }
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      if (!isDragging) return;
+      const dx = e.clientX - lastPointerX;
+      lastPointerX = e.clientX;
+      const deltaYaw = dx * 0.0085;
+      camYaw += deltaYaw;
+      camYawVel = deltaYaw * 0.65;
+    });
+
+    function stopDrag(e) {
+      if (!isDragging) return;
+      isDragging = false;
+      canvas.classList.remove("dragging");
+      if (e && e.pointerType === "mouse" && e.pointerId !== undefined) {
+        try { canvas.releasePointerCapture(e.pointerId); } catch {}
+      }
+    }
+    canvas.addEventListener("pointerup", stopDrag);
+    canvas.addEventListener("pointercancel", stopDrag);
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = true;
+      if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = true;
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+      if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+    });
+
+    // --- Scroll-Driven Bloom Timeline ---
+    const MAX_TIMELINE = 5.1;
+    let currentTimeline = 0;
+
+    function getScrollProgress() {
+      const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+      if (maxScroll <= 0) return 0;
+      return clamp(window.scrollY / maxScroll, 0, 1);
+    }
+
+    // --- Main Render Loop ---
+    const startTime = performance.now();
+    let lastFrameTime = startTime;
+
+    function render(now) {
+      const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+      lastFrameTime = now;
+      const breezeClock = (now - startTime) / 1000;
+
+      const scrollProg = getScrollProgress();
+      const targetTimeline = scrollProg * MAX_TIMELINE;
+      currentTimeline += (targetTimeline - currentTimeline) * Math.min(1, dt * 8.5);
+
+      scrollPrompt.style.opacity = scrollProg > 0.03 ? "0" : "1";
+
+      // Update sideways camera rotation (manual only, with smooth inertia)
+      if (!isDragging) {
+        if (keys.left) camYawVel -= 3.2 * dt * 0.08;
+        if (keys.right) camYawVel += 3.2 * dt * 0.08;
+        camYaw += camYawVel;
+        camYawVel *= Math.pow(0.05, dt);
+      }
+
+      cosCamY = Math.cos(camYaw);
+      sinCamY = Math.sin(camYaw);
+
+      // Clear buffers
+      zBuf.fill(-Infinity);
+      charBuf.fill(0);
+
+      drawBouquetWrap(smoothstep(0.0, 1.2, currentTimeline));
+
+      for (let i = 0; i < FLOWERS.length; i++) {
+        const f = FLOWERS[i];
+        const t = Math.max(0, currentTimeline - f.delay);
+
+        const stemProg = smoothstep(0.0, 1.5, t);
+        const leafProg = smoothstep(0.7, 2.3, t);
+        const bloomProg = smoothstep(1.5, 4.5, t);
+
+        const swayPhase = breezeClock * 1.25 + i * 0.9;
+        const swayX = Math.sin(swayPhase) * 0.95 * stemProg;
+        const swayZ = Math.cos(swayPhase * 0.85) * 0.75 * stemProg;
+        const swayPitch = Math.sin(swayPhase) * 0.045;
+        const swayRoll = Math.cos(swayPhase * 0.9) * 0.045;
+
+        const [tx, ty, tz] = drawStemAndLeaves(f, stemProg, leafProg, swayX, swayZ);
+        if (stemProg > 0.85) {
+          drawLily3D(f, tx, ty, tz, bloomProg, swayPitch, swayRoll);
+        }
+      }
+
+      // Paint ASCII frame
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.font = `bold ${CELL_H}px "Courier New", Courier, monospace`;
+      ctx.textBaseline = "top";
+
+      for (let y = 0; y < ROWS; y++) {
+        const row = y * COLS;
+        const py = y * CELL_H;
+        for (let x = 0; x < COLS; x++) {
+          const idx = row + x;
+          const chCode = charBuf[idx];
+          if (chCode !== 0) {
+            ctx.fillStyle = `rgb(${rBuf[idx]},${gBuf[idx]},${bBuf[idx]})`;
+            ctx.fillText(CHARS[chCode], x * CELL_W, py);
+          }
+        }
+      }
+
+      requestAnimationFrame(render);
+    }
+
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
